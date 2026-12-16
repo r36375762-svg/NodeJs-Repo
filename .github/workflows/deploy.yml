@@ -8,11 +8,14 @@ on:
 
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
 
-  # ===================================
+  # ==========================================
   # JOB 1: BUILD APPLICATION
-  # ===================================
+  # ==========================================
 
   build:
     name: Build Application
@@ -35,24 +38,32 @@ jobs:
       - name: Build TypeScript
         run: npm run build
 
+      - name: Verify build files
+        run: |
+          set -e
+
+          test -d dist
+          test -f package.json
+          test -f package-lock.json
+          test -f ecosystem.config.cjs
+
+          echo "Build files verified."
+
       - name: Create deployment package
         run: |
           set -e
 
           mkdir -p deploy
 
-          # Copy compiled JavaScript
           cp -r dist deploy/
 
-          # Copy package files
           cp package.json deploy/
           cp package-lock.json deploy/
-
-          # Copy PM2 configuration
           cp ecosystem.config.cjs deploy/
 
-          # Create tar package
           tar -czf deploy.tar.gz -C deploy .
+
+          echo "Deployment package created."
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -62,62 +73,103 @@ jobs:
           retention-days: 1
 
 
-  # ===================================
-  # JOB 2: DEPLOY TO EC2
-  # ===================================
+  # ==========================================
+  # JOB 2: DEPLOY APPLICATION TO EC2
+  # ==========================================
 
   deploy:
     name: Deploy to EC2
     needs: build
     runs-on: ubuntu-latest
 
+    env:
+      EC2_HOST: ${{ secrets.EC2_HOST }}
+      EC2_USERNAME: ${{ secrets.EC2_USERNAME }}
+      SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_KEY }}
+
     steps:
+
+      # ======================================
+      # DOWNLOAD BUILD ARTIFACT
+      # ======================================
 
       - name: Download build artifact
         uses: actions/download-artifact@v4
         with:
           name: deployment-package
 
-      # ===================================
-      # DEPLOYMENT
-      # ===================================
+      # ======================================
+      # CONFIGURE SSH
+      # ======================================
 
-      - name: Deploy to EC2 via SSH
-        env:
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USERNAME: ${{ secrets.EC2_USERNAME }}
-          SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_KEY }}
-
+      - name: Configure SSH
         run: |
           set -e
 
-          # Create SSH key
+          mkdir -p ~/.ssh
+
           printf '%s\n' "$SSH_PRIVATE_KEY" > private_key.pem
+
           chmod 600 private_key.pem
 
-          # Configure SSH
-          mkdir -p ~/.ssh
-          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
+          ssh-keygen -y -f private_key.pem > /dev/null
 
-          # Upload deployment package
-          scp -i private_key.pem \
-            -o StrictHostKeyChecking=yes \
-            deploy.tar.gz \
-            ${EC2_USERNAME}@${EC2_HOST}:/tmp/
+          echo "SSH configuration completed."
 
-          # Connect to EC2 and deploy
+      # ======================================
+      # TEST SSH CONNECTION
+      # ======================================
+
+      - name: Test EC2 connection
+        run: |
+          set -e
+
           ssh -i private_key.pem \
-            -o StrictHostKeyChecking=yes \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=no \
+            ${EC2_USERNAME}@${EC2_HOST} \
+            "whoami && hostname"
+
+          echo "EC2 connection successful."
+
+      # ======================================
+      # UPLOAD DEPLOYMENT PACKAGE
+      # ======================================
+
+      - name: Upload files to EC2
+        run: |
+          set -e
+
+          scp -i private_key.pem \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=no \
+            deploy.tar.gz \
+            ${EC2_USERNAME}@${EC2_HOST}:/tmp/deploy.tar.gz
+
+          echo "Files uploaded successfully."
+
+      # ======================================
+      # DEPLOY APPLICATION
+      # ======================================
+
+      - name: Deploy application
+        run: |
+
+          ssh -i private_key.pem \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=no \
             ${EC2_USERNAME}@${EC2_HOST} << 'EOF'
 
-            set -e
+            set -Eeuo pipefail
 
             APP_DIR="/var/www/express-app"
 
-            echo "Starting deployment..."
-
             cd "$APP_DIR"
+
+            echo "Starting deployment..."
 
             # Create backup
             if [ -d "dist" ]; then
@@ -130,8 +182,7 @@ jobs:
                 dist \
                 package.json \
                 package-lock.json \
-                ecosystem.config.cjs \
-                2>/dev/null
+                ecosystem.config.cjs
 
               # Keep last 5 backups
               ls -t backups/backup_*.tar.gz 2>/dev/null \
@@ -140,18 +191,15 @@ jobs:
 
             fi
 
-            # Extract new deployment
-            echo "Extracting new files..."
+            # Extract deployment package
+            echo "Extracting deployment files..."
 
-            tar -xzf /tmp/deploy.tar.gz \
-              -C "$APP_DIR"
+            tar -xzf /tmp/deploy.tar.gz -C "$APP_DIR"
 
             rm -f /tmp/deploy.tar.gz
 
-            # Create environment file if missing
+            # Preserve existing .env file
             if [ ! -f .env ]; then
-
-              echo "Creating default environment file..."
 
               echo "NODE_ENV=production" > .env
               echo "PORT=7000" >> .env
@@ -166,7 +214,7 @@ jobs:
             # Create logs directory
             mkdir -p logs
 
-            # Restart application using PM2
+            # Start or reload PM2
             if pm2 describe express-app > /dev/null 2>&1; then
 
               echo "Reloading application..."
@@ -181,49 +229,37 @@ jobs:
 
             fi
 
-            # Save PM2 process list
+            # Save PM2 configuration
             pm2 save
 
-            echo "Deployment completed!"
+            echo "Deployment completed successfully."
 
           EOF
 
-          # Remove private key
-          rm -f private_key.pem
-
-      # ===================================
-      # VERIFY DEPLOYMENT
-      # ===================================
+      # ======================================
+      # VERIFY APPLICATION
+      # ======================================
 
       - name: Verify deployment
-        env:
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USERNAME: ${{ secrets.EC2_USERNAME }}
-          SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_KEY }}
-
         run: |
 
           set -e
-
-          printf '%s\n' "$SSH_PRIVATE_KEY" > private_key.pem
-          chmod 600 private_key.pem
-
-          mkdir -p ~/.ssh
-          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
 
           echo "Checking application health..."
 
           for i in {1..6}; do
 
             response=$(ssh -i private_key.pem \
-              -o StrictHostKeyChecking=yes \
+              -o BatchMode=yes \
+              -o IdentitiesOnly=yes \
+              -o StrictHostKeyChecking=no \
               ${EC2_USERNAME}@${EC2_HOST} \
               "curl -s -o /dev/null -w '%{http_code}' http://localhost:7000/health || true")
 
             if [ "$response" = "200" ]; then
 
-              echo "Deployment successful!"
-              rm -f private_key.pem
+              echo "Application is healthy!"
+
               exit 0
 
             fi
@@ -234,50 +270,40 @@ jobs:
 
           done
 
-          rm -f private_key.pem
+          echo "Application health check failed."
 
-          echo "Deployment verification failed!"
           exit 1
 
-      # ===================================
+      # ======================================
       # ROLLBACK ON FAILURE
-      # ===================================
+      # ======================================
 
       - name: Rollback on failure
         if: failure()
-        env:
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USERNAME: ${{ secrets.EC2_USERNAME }}
-          SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_KEY }}
-
         run: |
-
-          set -e
 
           echo "Starting rollback..."
 
-          printf '%s\n' "$SSH_PRIVATE_KEY" > private_key.pem
-          chmod 600 private_key.pem
-
-          mkdir -p ~/.ssh
-          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
-
           ssh -i private_key.pem \
-            -o StrictHostKeyChecking=yes \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=no \
             ${EC2_USERNAME}@${EC2_HOST} << 'EOF'
 
-            set -e
+            set -Eeuo pipefail
 
-            cd /var/www/express-app
+            APP_DIR="/var/www/express-app"
+
+            cd "$APP_DIR"
 
             # Find latest backup
-            latest_backup=$(ls -t backups/backup_*.tar.gz 2>/dev/null | head -1)
+            latest_backup=$(ls -t backups/backup_*.tar.gz 2>/dev/null | head -1 || true)
 
             if [ -n "$latest_backup" ]; then
 
-              echo "Restoring previous version..."
+              echo "Restoring previous application..."
 
-              tar -xzf "$latest_backup" -C .
+              tar -xzf "$latest_backup" -C "$APP_DIR"
 
               npm ci --omit=dev
 
@@ -285,11 +311,11 @@ jobs:
 
               pm2 save
 
-              echo "Rollback completed!"
+              echo "Rollback successful."
 
             else
 
-              echo "No backup found!"
+              echo "No backup available."
 
               exit 1
 
@@ -297,6 +323,12 @@ jobs:
 
           EOF
 
-          rm -f private_key.pem
+      # ======================================
+      # CLEANUP SSH KEY
+      # ======================================
 
-          echo "Rollback process finished!"
+      - name: Cleanup
+        if: always()
+        run: |
+          rm -f private_key.pem
+          echo "SSH key cleanup completed."
