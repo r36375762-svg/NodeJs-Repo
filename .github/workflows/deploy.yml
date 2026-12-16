@@ -1,5 +1,5 @@
 
-name: Deploy to EC2 using git hub
+name: Deploy to EC2 using GitHub
 
 on:
   push:
@@ -24,7 +24,7 @@ jobs:
     steps:
 
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
         uses: actions/setup-node@v5
@@ -202,7 +202,7 @@ jobs:
             if [ ! -f .env ]; then
 
               echo "NODE_ENV=production" > .env
-              echo "PORT=7000" >> .env
+              echo "PORT=8000" >> .env
 
             fi
 
@@ -236,12 +236,12 @@ jobs:
 
             pm2 status
 
-            # Check application port
+            # Check application port 8000
             sleep 3
 
-            if ! sudo ss -tulpn | grep -q ':7000'; then
+            if ! sudo ss -tulpn | grep -q ':8000'; then
 
-              echo "Application is not listening on port 7000"
+              echo "Application is not listening on port 8000"
 
               pm2 logs express-app --lines 50 --nostream
 
@@ -262,7 +262,7 @@ jobs:
 
           set -e
 
-          echo "Checking application health..."
+          echo "Checking application health on port 8000..."
 
           for i in {1..12}; do
 
@@ -271,7 +271,7 @@ jobs:
               -o IdentitiesOnly=yes \
               -o StrictHostKeyChecking=no \
               ${EC2_USERNAME}@${EC2_HOST} \
-              "curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 http://127.0.0.1:7000/health || true")
+              "curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 http://127.0.0.1:8000/health || true")
 
             if [ "$response" = "200" ]; then
 
