@@ -1,4 +1,3 @@
-
 name: Deploy to EC2 using GitHub
 
 on:
@@ -14,7 +13,7 @@ permissions:
 jobs:
 
   # ==========================================
-  # JOB 1: BUILD APPLICATION abc
+  # JOB 1: BUILD APPLICATION
   # ==========================================
 
   build:
@@ -23,21 +22,26 @@ jobs:
 
     steps:
 
+      # Step 1: Checkout code
       - name: Checkout code
         uses: actions/checkout@v5
 
+      # Step 2: Setup Node.js
       - name: Setup Node.js
         uses: actions/setup-node@v5
         with:
           node-version: "20.13.1"
           cache: npm
 
+      # Step 3: Install dependencies
       - name: Install dependencies
         run: npm ci
 
+      # Step 4: Build TypeScript
       - name: Build TypeScript
         run: npm run build
 
+      # Step 5: Verify build files
       - name: Verify build files
         run: |
           set -e
@@ -47,8 +51,9 @@ jobs:
           test -f package-lock.json
           test -f ecosystem.config.cjs
 
-          echo "Build files verified."
+          echo "Build files verified successfully."
 
+      # Step 6: Create deployment package
       - name: Create deployment package
         run: |
           set -e
@@ -56,7 +61,6 @@ jobs:
           mkdir -p deploy
 
           cp -r dist deploy/
-
           cp package.json deploy/
           cp package-lock.json deploy/
           cp ecosystem.config.cjs deploy/
@@ -65,6 +69,7 @@ jobs:
 
           echo "Deployment package created."
 
+      # Step 7: Upload build artifact
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -90,7 +95,7 @@ jobs:
     steps:
 
       # ======================================
-      # DOWNLOAD BUILD ARTIFACT
+      # STEP 1: DOWNLOAD BUILD ARTIFACT
       # ======================================
 
       - name: Download build artifact
@@ -99,7 +104,7 @@ jobs:
           name: deployment-package
 
       # ======================================
-      # CONFIGURE SSH
+      # STEP 2: CONFIGURE SSH
       # ======================================
 
       - name: Configure SSH
@@ -117,7 +122,7 @@ jobs:
           echo "SSH configuration completed."
 
       # ======================================
-      # TEST SSH CONNECTION
+      # STEP 3: TEST EC2 CONNECTION
       # ======================================
 
       - name: Test EC2 connection
@@ -128,13 +133,13 @@ jobs:
             -o BatchMode=yes \
             -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=no \
-            ${EC2_USERNAME}@${EC2_HOST} \
+            "${EC2_USERNAME}@${EC2_HOST}" \
             "whoami && hostname"
 
           echo "EC2 connection successful."
 
       # ======================================
-      # UPLOAD DEPLOYMENT PACKAGE
+      # STEP 4: UPLOAD DEPLOYMENT PACKAGE
       # ======================================
 
       - name: Upload files to EC2
@@ -146,12 +151,12 @@ jobs:
             -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=no \
             deploy.tar.gz \
-            ${EC2_USERNAME}@${EC2_HOST}:/tmp/deploy.tar.gz
+            "${EC2_USERNAME}@${EC2_HOST}:/tmp/deploy.tar.gz"
 
           echo "Files uploaded successfully."
 
       # ======================================
-      # DEPLOY APPLICATION
+      # STEP 5: DEPLOY APPLICATION
       # ======================================
 
       - name: Deploy application
@@ -161,50 +166,70 @@ jobs:
             -o BatchMode=yes \
             -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=no \
-            ${EC2_USERNAME}@${EC2_HOST} << 'EOF'
+            "${EC2_USERNAME}@${EC2_HOST}" << 'EOF'
 
             set -Eeuo pipefail
 
             APP_DIR="/var/www/express-app"
 
-            cd "$APP_DIR"
-
             echo "Starting deployment..."
 
-            # Create backup
-            if [ -d "dist" ]; then
+            # Create application directory
+            sudo mkdir -p "$APP_DIR"
+
+            # FIX 1: Correct application ownership
+            echo "Fixing directory permissions..."
+
+            sudo chown -R "$(id -un):$(id -gn)" "$APP_DIR"
+
+            cd "$APP_DIR"
+
+            # Create backup directory
+            mkdir -p backups
+
+            # FIX 2: Create backup of previous deployment
+            if [ -f "package.json" ] && [ -f "package-lock.json" ]; then
 
               timestamp=$(date +%Y%m%d_%H%M%S)
 
-              mkdir -p backups
+              echo "Creating deployment backup..."
 
               tar -czf "backups/backup_${timestamp}.tar.gz" \
+                --ignore-failed-read \
                 dist \
                 package.json \
                 package-lock.json \
                 ecosystem.config.cjs
 
               # Keep last 5 backups
-              ls -t backups/backup_*.tar.gz 2>/dev/null \
+              ls -1t backups/backup_*.tar.gz 2>/dev/null \
                 | tail -n +6 \
                 | xargs -r rm
 
             fi
 
-            # Extract deployment package
+            # FIX 3: Extract deployment package
             echo "Extracting deployment files..."
 
             tar -xzf /tmp/deploy.tar.gz -C "$APP_DIR"
 
             rm -f /tmp/deploy.tar.gz
 
-            # Preserve existing .env file
+            # FIX 4: Preserve existing environment variables
             if [ ! -f .env ]; then
 
               echo "NODE_ENV=production" > .env
               echo "PORT=8000" >> .env
 
             fi
+
+            # Ensure ownership after extraction
+            sudo chown -R "$(id -un):$(id -gn)" "$APP_DIR"
+
+            # FIX 5: Remove old node_modules
+            echo "Removing old dependencies..."
+
+            rm -rf node_modules
 
             # Install production dependencies
             echo "Installing production dependencies..."
@@ -214,31 +239,23 @@ jobs:
             # Create logs directory
             mkdir -p logs
 
-            # Start or reload PM2
-            if pm2 describe express-app > /dev/null 2>&1; then
+            # FIX 6: Start or reload PM2
+            echo "Starting or reloading PM2..."
 
-              echo "Reloading application..."
-
-              pm2 reload ecosystem.config.cjs --update-env
-
-            else
-
-              echo "Starting application..."
-
-              pm2 start ecosystem.config.cjs
-
-            fi
+            pm2 startOrReload ecosystem.config.cjs --update-env
 
             # Save PM2 configuration
             pm2 save
 
+            # Check PM2 status
             echo "Checking PM2 status..."
 
             pm2 status
 
-            # Check application port 8000
-            sleep 3
+            # Wait for application startup
+            sleep 5
 
+            # Check port 8000
             if ! sudo ss -tulpn | grep -q ':8000'; then
 
               echo "Application is not listening on port 8000"
@@ -254,7 +271,7 @@ jobs:
           EOF
 
       # ======================================
-      # VERIFY APPLICATION
+      # STEP 6: VERIFY APPLICATION HEALTH
       # ======================================
 
       - name: Verify deployment
@@ -270,12 +287,13 @@ jobs:
               -o BatchMode=yes \
               -o IdentitiesOnly=yes \
               -o StrictHostKeyChecking=no \
-              ${EC2_USERNAME}@${EC2_HOST} \
+              "${EC2_USERNAME}@${EC2_HOST}" \
               "curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 http://127.0.0.1:8000/health || true")
 
             if [ "$response" = "200" ]; then
 
               echo "Application is healthy!"
+              echo "HTTP Status: 200"
 
               exit 0
 
@@ -295,13 +313,13 @@ jobs:
             -o BatchMode=yes \
             -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=no \
-            ${EC2_USERNAME}@${EC2_HOST} \
+            "${EC2_USERNAME}@${EC2_HOST}" \
             "pm2 status; pm2 logs express-app --lines 50 --nostream; sudo ss -tulpn"
 
           exit 1
 
       # ======================================
-      # ROLLBACK ON FAILURE
+      # STEP 7: ROLLBACK ON FAILURE
       # ======================================
 
       - name: Rollback on failure
@@ -314,7 +332,7 @@ jobs:
             -o BatchMode=yes \
             -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=no \
-            ${EC2_USERNAME}@${EC2_HOST} << 'EOF'
+            "${EC2_USERNAME}@${EC2_HOST}" << 'EOF'
 
             set -Eeuo pipefail
 
@@ -323,25 +341,29 @@ jobs:
             cd "$APP_DIR"
 
             # Find latest backup
-            latest_backup=$(ls -t backups/backup_*.tar.gz 2>/dev/null | head -1 || true)
+            latest_backup=$(ls -1t backups/backup_*.tar.gz 2>/dev/null | head -1 || true)
 
             if [ -n "$latest_backup" ]; then
 
               echo "Restoring previous application..."
 
+              sudo chown -R "$(id -un):$(id -gn)" "$APP_DIR"
+
               tar -xzf "$latest_backup" -C "$APP_DIR"
+
+              rm -rf node_modules
 
               npm ci --omit=dev
 
-              pm2 reload ecosystem.config.cjs --update-env
+              pm2 startOrReload ecosystem.config.cjs --update-env
 
               pm2 save
 
-              echo "Rollback successful."
+              echo "Rollback completed."
 
             else
 
-              echo "No backup available."
+              echo "No previous backup available."
 
               exit 1
 
@@ -350,11 +372,13 @@ jobs:
           EOF
 
       # ======================================
-      # CLEANUP SSH KEY
+      # STEP 8: CLEANUP SSH KEY
       # ======================================
 
       - name: Cleanup
         if: always()
         run: |
+
           rm -f private_key.pem
+
           echo "SSH key cleanup completed."
