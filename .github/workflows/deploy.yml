@@ -232,6 +232,23 @@ jobs:
             # Save PM2 configuration
             pm2 save
 
+            echo "Checking PM2 status..."
+
+            pm2 status
+
+            # Check application port
+            sleep 3
+
+            if ! sudo ss -tulpn | grep -q ':7000'; then
+
+              echo "Application is not listening on port 7000"
+
+              pm2 logs express-app --lines 50 --nostream
+
+              exit 1
+
+            fi
+
             echo "Deployment completed successfully."
 
           EOF
@@ -247,14 +264,14 @@ jobs:
 
           echo "Checking application health..."
 
-          for i in {1..6}; do
+          for i in {1..12}; do
 
             response=$(ssh -i private_key.pem \
               -o BatchMode=yes \
               -o IdentitiesOnly=yes \
               -o StrictHostKeyChecking=no \
               ${EC2_USERNAME}@${EC2_HOST} \
-              "curl -s -o /dev/null -w '%{http_code}' http://localhost:7000/health || true")
+              "curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 http://127.0.0.1:7000/health || true")
 
             if [ "$response" = "200" ]; then
 
@@ -271,6 +288,15 @@ jobs:
           done
 
           echo "Application health check failed."
+
+          echo "Checking PM2 logs..."
+
+          ssh -i private_key.pem \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=no \
+            ${EC2_USERNAME}@${EC2_HOST} \
+            "pm2 status; pm2 logs express-app --lines 50 --nostream; sudo ss -tulpn"
 
           exit 1
 
