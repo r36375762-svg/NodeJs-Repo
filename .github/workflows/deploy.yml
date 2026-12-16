@@ -1,16 +1,25 @@
+
 name: Deploy to EC2
 
 on:
   push:
-    branches: [main]
-  workflow_dispatch: # manual trigger
+    branches:
+      - main
+
+  workflow_dispatch:
 
 jobs:
+
+  # ===================================
+  # JOB 1: BUILD APPLICATION
+  # ===================================
+
   build:
     name: Build Application
     runs-on: ubuntu-latest
 
     steps:
+
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -18,7 +27,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "20.13.1"
-          cache: "npm"
+          cache: npm
 
       - name: Install dependencies
         run: npm ci
@@ -26,15 +35,23 @@ jobs:
       - name: Build TypeScript
         run: npm run build
 
-      - name: Create deployment package (without node_modules)
+      - name: Create deployment package
         run: |
+          set -e
+
           mkdir -p deploy
+
+          # Copy compiled JavaScript
           cp -r dist deploy/
-          cp -r src deploy/
-          cp package*.json deploy/
+
+          # Copy package files
+          cp package.json deploy/
+          cp package-lock.json deploy/
+
+          # Copy PM2 configuration
           cp ecosystem.config.cjs deploy/
-          # Copy .env.example if exists
-          [ -f .env.example ] && cp .env.example deploy/ || echo "No .env.example found"
+
+          # Create tar package
           tar -czf deploy.tar.gz -C deploy .
 
       - name: Upload build artifact
@@ -44,117 +61,189 @@ jobs:
           path: deploy.tar.gz
           retention-days: 1
 
+
+  # ===================================
+  # JOB 2: DEPLOY TO EC2
+  # ===================================
+
   deploy:
     name: Deploy to EC2
     needs: build
     runs-on: ubuntu-latest
 
     steps:
+
       - name: Download build artifact
         uses: actions/download-artifact@v4
         with:
           name: deployment-package
+
+      # ===================================
+      # DEPLOYMENT
+      # ===================================
 
       - name: Deploy to EC2 via SSH
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USERNAME: ${{ secrets.EC2_USERNAME }}
           SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+
         run: |
-          # Create SSH key file
-          echo "$SSH_PRIVATE_KEY" > private_key.pem
+          set -e
+
+          # Create SSH key
+          printf '%s\n' "$SSH_PRIVATE_KEY" > private_key.pem
           chmod 600 private_key.pem
 
-          # Copy deployment package to EC2
-          scp -i private_key.pem -o StrictHostKeyChecking=no \
-            deploy.tar.gz ${EC2_USERNAME}@${EC2_HOST}:/tmp/
+          # Configure SSH
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
 
-          # SSH into EC2 and deploy
-          ssh -i private_key.pem -o StrictHostKeyChecking=no \
+          # Upload deployment package
+          scp -i private_key.pem \
+            -o StrictHostKeyChecking=yes \
+            deploy.tar.gz \
+            ${EC2_USERNAME}@${EC2_HOST}:/tmp/
+
+          # Connect to EC2 and deploy
+          ssh -i private_key.pem \
+            -o StrictHostKeyChecking=yes \
             ${EC2_USERNAME}@${EC2_HOST} << 'EOF'
-            
-            # Navigate to app directory
-            cd /var/www/express-app
 
-            # Fix ownership first (important!)
-            echo "Fixing directory ownership..."
-            sudo chown -R $USER:$USER /var/www/express-app
-            
-            
-            # Backup current version
+            set -e
+
+            APP_DIR="/var/www/express-app"
+
+            echo "Starting deployment..."
+
+            cd "$APP_DIR"
+
+            # Create backup
             if [ -d "dist" ]; then
-              timestamp=$(date +%Y%m%d_%H%M%S)
-              mkdir -p backups
-              tar -czf backups/backup_${timestamp}.tar.gz dist package.json ecosystem.config.cjs .env 2>/dev/null || true
-              # Keep only last 5 backups
-              ls -t backups/backup_*.tar.gz 2>/dev/null | tail -n +6 | xargs -r rm
-            fi
-            
-            # Extract new version (this will overwrite existing files)
-            echo "Extracting new deployment package..."
-            tar --overwrite -xzf /tmp/deploy.tar.gz -C /var/www/express-app
-            rm /tmp/deploy.tar.gz
 
-            # Fix ownership after extraction
-            sudo chown -R $USER:$USER /var/www/express-app
-            
-            
-            # Install production dependencies on the server
-            echo ""
-            echo "Installing production dependencies..."
-            npm ci
-            
-            # Create .env file if needed (only on first deploy)
+              timestamp=$(date +%Y%m%d_%H%M%S)
+
+              mkdir -p backups
+
+              tar -czf "backups/backup_${timestamp}.tar.gz" \
+                dist \
+                package.json \
+                package-lock.json \
+                ecosystem.config.cjs \
+                2>/dev/null
+
+              # Keep last 5 backups
+              ls -t backups/backup_*.tar.gz 2>/dev/null \
+                | tail -n +6 \
+                | xargs -r rm
+
+            fi
+
+            # Extract new deployment
+            echo "Extracting new files..."
+
+            tar -xzf /tmp/deploy.tar.gz \
+              -C "$APP_DIR"
+
+            rm -f /tmp/deploy.tar.gz
+
+            # Create environment file if missing
             if [ ! -f .env ]; then
-              echo "Creating default .env file..."
+
+              echo "Creating default environment file..."
+
               echo "NODE_ENV=production" > .env
               echo "PORT=8000" >> .env
+
             fi
-            
+
+            # Install production dependencies
+            echo "Installing production dependencies..."
+
+            npm ci --omit=dev
+
             # Create logs directory
             mkdir -p logs
-            
-            # Zero-downtime reload with PM2
+
+            # Restart application using PM2
             if pm2 describe express-app > /dev/null 2>&1; then
-              echo "Reloading PM2 app (zero-downtime)..."
-              sudo pm2 reload ecosystem.config.cjs --update-env
+
+              echo "Reloading application..."
+
+              pm2 reload ecosystem.config.cjs --update-env
+
             else
-              echo "Starting new PM2 process..."
-              sudo pm2 start ecosystem.config.cjs
+
+              echo "Starting application..."
+
+              pm2 start ecosystem.config.cjs
+
             fi
-            
+
             # Save PM2 process list
-            sudo pm2 save
-           
+            pm2 save
+
+            echo "Deployment completed!"
+
           EOF
 
-          # Cleanup
-          rm private_key.pem
+          # Remove private key
+          rm -f private_key.pem
+
+      # ===================================
+      # VERIFY DEPLOYMENT
+      # ===================================
 
       - name: Verify deployment
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
-        run: |
-          echo "Waiting for application to start..."
-          sleep 10
+          EC2_USERNAME: ${{ secrets.EC2_USERNAME }}
+          SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
 
-          # Check if app responds via nginx (try multiple times)
-          for i in {1..2}; do
-            echo "Attempt $i of 2..."
-            response=$(curl -s -o /dev/null -w "%{http_code}" http://${EC2_HOST} 2>/dev/null || echo "000")
-            
-            if [ "$response" = "200" ] || [ "$response" = "301" ] || [ "$response" = "302" ]; then
-              echo "✅ Deployment successful! App is responding with status: $response"
+        run: |
+
+          set -e
+
+          printf '%s\n' "$SSH_PRIVATE_KEY" > private_key.pem
+          chmod 600 private_key.pem
+
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+          echo "Checking application health..."
+
+          for i in {1..6}; do
+
+            response=$(ssh -i private_key.pem \
+              -o StrictHostKeyChecking=yes \
+              ${EC2_USERNAME}@${EC2_HOST} \
+              "curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/health || true")
+
+            if [ "$response" = "200" ]; then
+
+              echo "Deployment successful!"
+              rm -f private_key.pem
               exit 0
+
             fi
-            
-            echo "Got response: $response, waiting 5 seconds..."
+
+            echo "Attempt $i: HTTP $response"
+
             sleep 5
+
           done
 
-          echo "❌ Deployment verification failed after 2 attempts"
-          echo "Please check PM2 logs on the server"
+          rm -f private_key.pem
+
+          echo "Deployment verification failed!"
           exit 1
+
+      # ===================================
+      # ROLLBACK ON FAILURE
+      # ===================================
 
       - name: Rollback on failure
         if: failure()
@@ -162,32 +251,55 @@ jobs:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USERNAME: ${{ secrets.EC2_USERNAME }}
           SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_KEY }}
-        run: |
-          echo "🔄 Attempting to rollback to previous version..."
+          SSH_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
 
-          echo "$SSH_PRIVATE_KEY" > private_key.pem
+        run: |
+
+          set -e
+
+          echo "Starting rollback..."
+
+          printf '%s\n' "$SSH_PRIVATE_KEY" > private_key.pem
           chmod 600 private_key.pem
 
-          ssh -i private_key.pem -o StrictHostKeyChecking=no \
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+          ssh -i private_key.pem \
+            -o StrictHostKeyChecking=yes \
             ${EC2_USERNAME}@${EC2_HOST} << 'EOF'
-            
+
+            set -e
+
             cd /var/www/express-app
 
-            # Fix ownership first (important!)
-            sudo chown -R $USER:$USER /var/www/express-app
-            
             # Find latest backup
             latest_backup=$(ls -t backups/backup_*.tar.gz 2>/dev/null | head -1)
-            
+
             if [ -n "$latest_backup" ]; then
-              echo "Found backup: $latest_backup"
-              tar -xzf "$latest_backup" -C /var/www/express-app
-              npm ci
-              pm2 reload ecosystem.config.cjs
-              echo "✅ Rolled back to previous version"
+
+              echo "Restoring previous version..."
+
+              tar -xzf "$latest_backup" -C .
+
+              npm ci --omit=dev
+
+              pm2 reload ecosystem.config.cjs --update-env
+
+              pm2 save
+
+              echo "Rollback completed!"
+
             else
-              echo "⚠️ No backup found, cannot rollback"
+
+              echo "No backup found!"
+
+              exit 1
+
             fi
+
           EOF
 
-          rm private_key.pem
+          rm -f private_key.pem
+
+          echo "Rollback process finished!"
